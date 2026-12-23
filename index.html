@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Wurm Arena</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  *{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  html,body{margin:0;height:100%;overflow:hidden;background:#0d1117;color:#e8eef5;font-family:system-ui,sans-serif;touch-action:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%}
+  .zone{position:fixed;top:0;bottom:0;width:50%;z-index:5}
+  #zl{left:0}#zr{right:0}
+  .stick{position:fixed;width:120px;height:120px;margin:-60px 0 0 -60px;border-radius:50%;border:3px solid rgba(255,255,255,.35);background:rgba(255,255,255,.08);display:none;z-index:6;pointer-events:none}
+  .knob{position:absolute;left:50%;top:50%;width:54px;height:54px;margin:-27px 0 0 -27px;border-radius:50%;background:rgba(255,255,255,.55)}
+  #hint{position:fixed;bottom:14px;left:0;right:0;text-align:center;font-size:.85rem;opacity:.5;z-index:4;pointer-events:none}
+  #hud{position:fixed;top:10px;left:12px;z-index:7;font-size:.95rem;line-height:1.5;text-shadow:0 1px 3px #000;pointer-events:none}
+  #lb{position:fixed;top:10px;right:12px;z-index:7;font-size:.85rem;text-align:right;line-height:1.4;text-shadow:0 1px 3px #000;pointer-events:none}
+  .overlay{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:rgba(5,8,12,.85)}
+  .card{background:#18202b;border:2px solid #2e3b4e;border-radius:14px;padding:22px 26px;width:min(92vw,380px);text-align:center}
+  .card h1{margin:0 0 4px}
+  input{width:100%;padding:11px;font-size:1.05rem;border-radius:8px;border:2px solid #2e3b4e;background:#0d1117;color:#fff;margin:6px 0;text-align:center}
+  button{width:100%;padding:12px;margin:6px 0;font-size:1.05rem;border:0;border-radius:8px;background:#3ddc97;color:#06251a;font-weight:700;cursor:pointer}
+  button.alt{background:#4aa3ff;color:#04182c}
+  #msg{min-height:1.3em;font-size:.9rem;color:#ffb86b}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="zone" id="zl"></div><div class="zone" id="zr"></div>
+<div class="stick" id="sl"><div class="knob"></div></div>
+<div class="stick" id="sr"><div class="knob"></div></div>
+<div id="hud" class="hidden"></div>
+<div id="lb" class="hidden"></div>
+<div id="hint" class="hidden">Links: lenken · Rechts: Turbo (kostet Länge) · Maus: zielen + Klick/Leertaste</div>
+
+<div class="overlay" id="menu">
+  <div class="card">
+    <h1>🐛 Wurm Arena</h1>
+    <p style="opacity:.7;margin:0 0 10px">Friss Futter, kreuze andere Würmer ab!</p>
+    <input id="name" maxlength="12" placeholder="Dein Name">
+    <button id="host">Raum erstellen</button>
+    <input id="code" maxlength="4" placeholder="Code vom anderen Gerät">
+    <button class="alt" id="join">Beitreten</button>
+    <div id="msg"></div>
+  </div>
+</div>
+<div class="overlay hidden" id="dead">
+  <div class="card">
+    <h1>💀 Gefressen!</h1>
+    <p id="deadInfo"></p>
+    <button id="again">Nochmal</button>
+  </div>
+</div>
+
+<script>
+const R = 2500, FOOD_TARGET = 600;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let W, H, dpr;
+function resize(){ dpr = window.devicePixelRatio||1; W = innerWidth; H = innerHeight; cv.width = W*dpr; cv.height = H*dpr; }
+addEventListener('resize', resize); resize();
+
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+const angDiff = (a,b)=>{ let d=a-b; while(d>Math.PI)d-=2*Math.PI; while(d<-Math.PI)d+=2*Math.PI; return d; };
+$('name').value = localStorage.getItem('wname') || '';
+
+/* ---------- Eingabe ---------- */
+const input = { angle:0, boost:false };
+let lastTouch = 0;
+function setupStick(zoneId, stickId, onMove, onEnd){
+  const z = $(zoneId), s = $(stickId), k = s.firstElementChild;
+  let id = null, ox=0, oy=0;
+  z.addEventListener('touchstart', e=>{
+    if (id!==null) return;
+    const t = e.changedTouches[0]; id = t.identifier; ox=t.clientX; oy=t.clientY;
+    s.style.display='block'; s.style.left=ox+'px'; s.style.top=oy+'px';
+    k.style.transform='translate(0,0)'; lastTouch=Date.now(); onMove(0,0); e.preventDefault();
+  },{passive:false});
+  z.addEventListener('touchmove', e=>{
+    for (const t of e.changedTouches) if (t.identifier===id){
+      let dx=t.clientX-ox, dy=t.clientY-oy; const d=Math.hypot(dx,dy), m=50;
+      if (d>m){ dx=dx/d*m; dy=dy/d*m; }
+      k.style.transform=`translate(${dx}px,${dy}px)`; onMove(dx,dy); lastTouch=Date.now();
+    }
+    e.preventDefault();
+  },{passive:false});
+  const end = e=>{
+    for (const t of e.changedTouches) if (t.identifier===id){ id=null; s.style.display='none'; onEnd(); }
+  };
+  z.addEventListener('touchend', end); z.addEventListener('touchcancel', end);
+}
+setupStick('zl','sl',(dx,dy)=>{ if (Math.hypot(dx,dy)>8) input.angle=Math.atan2(dy,dx); },()=>{});
+setupStick('zr','sr',(dx,dy)=>{ input.boost = true; },()=>{ input.boost=false; });
+
+addEventListener('mousemove', e=>{
+  if (Date.now()-lastTouch<800) return;
+  input.angle = Math.atan2(e.clientY-H/2, e.clientX-W/2);
+});
+addEventListener('mousedown', e=>{ if (Date.now()-lastTouch>800) input.boost = true; });
+addEventListener('mouseup', ()=>{ if (Date.now()-lastTouch>800) input.boost = false; });
+addEventListener('keydown', e=>{ if (e.code==='Space'){ input.boost=true; e.preventDefault(); } });
+addEventListener('keyup', e=>{ if (e.code==='Space') input.boost=false; });
+
+/* ---------- Spiel-Simulation (nur Host) ---------- */
+let mode = null;          // 'host' | 'guest'
+let worms = new Map();
+let food = [];
+let foodId = 0, botCount = 0;
+const conns = new Map();  // peerId -> conn
+const BOT_NAMES = ['Zick','Zack','Blitz','Nudel','Kriech','Wuppi','Schleim','Rakete'];
+
+const radius = w => 7 + Math.min(14, Math.sqrt(w.mass)*0.5);
+const segCount = m => Math.min(500, 10 + Math.floor(m*0.5));
+
+function spawnWorm(id, name, isBot){
+  const a = Math.random()*Math.PI*2, d = Math.random()*R*0.7;
+  const x = Math.cos(a)*d, y = Math.sin(a)*d, ang = Math.random()*Math.PI*2;
+  const w = { id, name, isBot, hue: Math.floor(Math.random()*360), mass: 15, angle: ang, target: ang,
+              boost:false, drop:0, think:0, alive:true, segs:[], respawnAt:0 };
+  const n = segCount(w.mass), sp = radius(w)*0.7;
+  for (let i=0;i<n;i++) w.segs.push({x:x-Math.cos(ang)*sp*i, y:y-Math.sin(ang)*sp*i});
+  worms.set(id, w);
+  return w;
+}
+function addFood(x,y,v,h){ food.push({id:foodId++, x, y, v, h}); }
+function spawnAmbient(){
+  const a = Math.random()*Math.PI*2, d = Math.sqrt(Math.random())*(R-40);
+  addFood(Math.cos(a)*d, Math.sin(a)*d, 0.6+Math.random()*0.8, Math.floor(Math.random()*360));
+}
+function kill(w){
+  if (!w.alive) return;
+  w.alive = false; w.boost=false;
+  const per = Math.max(1, (w.mass*0.8) / (w.segs.length/2));
+  for (let i=0;i<w.segs.length;i+=2){
+    addFood(w.segs[i].x+(Math.random()-.5)*14, w.segs[i].y+(Math.random()-.5)*14, per, w.hue);
+  }
+  w.finalMass = w.mass;
+  w.respawnAt = performance.now() + 3000;
+}
+
+function think(b){
+  const h = b.segs[0], r = radius(b);
+  if (Math.hypot(h.x,h.y) > R-260){ b.target = Math.atan2(-h.y,-h.x); return; }
+  const px = h.x+Math.cos(b.angle)*(r*4+40), py = h.y+Math.sin(b.angle)*(r*4+40);
+  for (const o of worms.values()){
+    if (o===b || !o.alive) continue;
+    const ro = radius(o)+r+20;
+    for (let i=0;i<o.segs.length;i+=2){
+      const s=o.segs[i];
+      if ((s.x-px)**2+(s.y-py)**2 < ro*ro){ b.target = b.angle + (Math.random()<.5?1:-1)*1.7; return; }
+    }
+  }
+  let best=null, bd=360*360;
+  for (const f of food){
+    const d=(f.x-h.x)**2+(f.y-h.y)**2;
+    if (d<bd){ bd=d; best=f; }
+  }
+  if (best) b.target = Math.atan2(best.y-h.y, best.x-h.x);
+  else b.target = b.angle + (Math.random()-.5)*1.2;
+}
+
+function stepWorm(w, dt){
+  const maxT = (3.6 - Math.min(1.5, w.mass/400))*dt;
+  w.angle += clamp(angDiff(w.target, w.angle), -maxT, maxT);
+  const boosting = w.boost && w.mass > 12;
+  const speed = boosting ? 290 : 170;
+  const h = w.segs[0];
+  h.x += Math.cos(w.angle)*speed*dt; h.y += Math.sin(w.angle)*speed*dt;
+  if (boosting){
+    w.mass -= 7*dt; w.drop += dt;
+    if (w.drop > 0.15){ w.drop=0; const t=w.segs[w.segs.length-1]; addFood(t.x,t.y,0.6,w.hue); }
+  }
+  const n = segCount(w.mass), sp = radius(w)*0.7;
+  while (w.segs.length<n){ const l=w.segs[w.segs.length-1]; w.segs.push({x:l.x,y:l.y}); }
+  while (w.segs.length>n) w.segs.pop();
+  for (let i=1;i<w.segs.length;i++){
+    const p=w.segs[i-1], s=w.segs[i];
+    const dx=p.x-s.x, dy=p.y-s.y, d=Math.hypot(dx,dy);
+    if (d>sp){ s.x += dx/d*(d-sp); s.y += dy/d*(d-sp); }
+  }
+}
+
+function simulate(dt){
+  const now = performance.now();
+  for (const w of worms.values()){
+    if (!w.alive){
+      if (w.isBot && now>w.respawnAt) spawnWorm(w.id, w.name, true);
+      continue;
+    }
+    if (w.isBot){ w.think -= dt; if (w.think<=0){ w.think = 0.12+Math.random()*0.1; think(w); } }
+    stepWorm(w, dt);
+    const h = w.segs[0], r = radius(w);
+    if (Math.hypot(h.x,h.y) > R){ kill(w); continue; }
+    for (let i=food.length-1;i>=0;i--){
+      const f=food[i], er=r+10;
+      if ((f.x-h.x)**2+(f.y-h.y)**2 < er*er){ w.mass += f.v; food[i]=food[food.length-1]; food.pop(); }
+    }
+  }
+  for (const a of worms.values()){
+    if (!a.alive) continue;
+    const h=a.segs[0], ra=radius(a)*0.6;
+    outer: for (const b of worms.values()){
+      if (b===a || !b.alive) continue;
+      const lim = radius(b)+ra;
+      for (let j=0;j<b.segs.length;j++){
+        const s=b.segs[j], dx=s.x-h.x, dy=s.y-h.y;
+        if (dx*dx+dy*dy < lim*lim){ kill(a); break outer; }
+      }
+    }
+  }
+  if (food.length < FOOD_TARGET) for (let i=0;i<8;i++) spawnAmbient();
+}
+
+function snapshotFor(cx, cy){
+  const w=[];
+  for (const o of worms.values()) if (o.alive){
+    const s=[]; for (const p of o.segs){ s.push(Math.round(p.x), Math.round(p.y)); }
+    w.push({i:o.id, n:o.name, h:o.hue, b:o.boost&&o.mass>12, m:Math.round(o.mass), r:Math.round(radius(o)*10)/10, s});
+  }
+  const f=[];
+  for (const p of food){
+    if (Math.abs(p.x-cx)<1100 && Math.abs(p.y-cy)<1100) f.push(Math.round(p.x),Math.round(p.y),p.h,Math.round(p.v*10)/10);
+  }
+  const l = [...worms.values()].filter(o=>o.alive).sort((a,b)=>b.mass-a.mass).slice(0,5).map(o=>[o.name,Math.round(o.mass)]);
+  return {w, f, l};
+}
+
+/* ---------- Netzwerk ---------- */
+let peer=null, conn=null, myId='host', roomCode='';
+const genCode = ()=>{ const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s=''; for(let i=0;i<4;i++) s+=c[Math.floor(Math.random()*c.length)]; return s; };
+
+function startHost(){
+  mode='host'; myId='host';
+  worms.clear(); food=[];
+  for (let i=0;i<FOOD_TARGET;i++) spawnAmbient();
+  spawnWorm('host', playerName(), false);
+  for (let i=0;i<6;i++) addBot();
+  showGameUI();
+  roomCode = genCode();
+  try{
+    peer = new Peer('wurmarena-'+roomCode);
+    peer.on('open', ()=>{ $('hud').dataset.code = roomCode; });
+    peer.on('error', e=>{ if (e.type==='unavailable-id'){ peer.destroy(); roomCode=genCode(); peer=new Peer('wurmarena-'+roomCode); } });
+    peer.on('connection', c=>{
+      c.on('open', ()=>{ conns.set(c.peer, c); });
+      c.on('data', d=>{
+        if (d.t==='join'){
+          spawnWorm(c.peer, (d.n||'Gast').slice(0,12), false);
+          c.send({t:'welcome', id:c.peer});
+        } else if (d.t==='i'){
+          const w=worms.get(c.peer); if (w&&w.alive){ w.target=d.a; w.boost=!!d.b; }
+        } else if (d.t==='r'){
+          const w=worms.get(c.peer); if (w && !w.alive) spawnWorm(c.peer, w.name, false);
+        }
+      });
+      const gone=()=>{ conns.delete(c.peer); const w=worms.get(c.peer); if(w){ kill(w); worms.delete(c.peer);} };
+      c.on('close', gone); c.on('error', gone);
+    });
+  }catch(e){ roomCode='(offline)'; }
+}
+function addBot(){ botCount++; spawnWorm('bot'+botCount, BOT_NAMES[botCount%BOT_NAMES.length], true); }
+
+function startGuest(code){
+  mode='guest';
+  $('msg').textContent='Verbinde …';
+  peer = new Peer();
+  peer.on('error', e=>{ $('msg').textContent='Verbindung fehlgeschlagen. Code richtig? Läuft der Host?'; });
+  peer.on('open', ()=>{
+    conn = peer.connect('wurmarena-'+code.toUpperCase(), {reliable:false});
+    conn.on('open', ()=>{
+      conn.send({t:'join', n:playerName()});
+      showGameUI();
+      setInterval(()=>{ if(conn.open) conn.send({t:'i', a:input.angle, b:input.boost}); }, 33);
+    });
+    conn.on('data', d=>{
+      if (d.t==='welcome') myId=d.id;
+      else if (d.t==='s'){ buf.push({t:performance.now(), s:d.s}); if(buf.length>6) buf.shift(); }
+    });
+    conn.on('close', ()=>{ alert('Verbindung zum Host getrennt.'); location.reload(); });
+  });
+}
+
+/* ---------- Rendering ---------- */
+let buf=[], state={w:[],f:[],l:[]}, cam={x:0,y:0}, lastMass=0, lastSend=0;
+
+function guestState(){
+  if (!buf.length) return state;
+  const rt = performance.now()-100;
+  let a=null,b=null;
+  for (let i=0;i<buf.length-1;i++) if (buf[i].t<=rt && rt<buf[i+1].t){ a=buf[i]; b=buf[i+1]; break; }
+  if (!a) return buf[buf.length-1].s;
+  const k=(rt-a.t)/(b.t-a.t), out={w:[],f:b.s.f,l:b.s.l};
+  for (const wb of b.s.w){
+    const wa=a.s.w.find(x=>x.i===wb.i);
+    if (!wa){ out.w.push(wb); continue; }
+    const s=wb.s.slice(), n=Math.min(wa.s.length, wb.s.length);
+    for (let i=0;i<n;i++) s[i]=wa.s[i]+(wb.s[i]-wa.s[i])*k;
+    out.w.push({...wb, s});
+  }
+  return out;
+}
+
+function draw(){
+  const me = state.w.find(w=>w.i===myId);
+  if (me){ cam.x=me.s[0]; cam.y=me.s[1]; lastMass=me.m; }
+  const zoom = Math.min(W,H)/650 * Math.max(0.55, 1 - (me?me.m:lastMass)/1800);
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle='#070a0f'; ctx.fillRect(0,0,cv.width,cv.height);
+  const sc = zoom*dpr;
+  ctx.setTransform(sc,0,0,sc, cv.width/2-cam.x*sc, cv.height/2-cam.y*sc);
+  const vw=W/zoom/2+60, vh=H/zoom/2+60;
+
+  ctx.beginPath(); ctx.arc(0,0,R,0,Math.PI*2); ctx.fillStyle='#0f1620'; ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,.04)'; ctx.lineWidth=1; ctx.beginPath();
+  const g=80, x0=Math.floor((cam.x-vw)/g)*g, y0=Math.floor((cam.y-vh)/g)*g;
+  for (let x=x0;x<cam.x+vw;x+=g){ ctx.moveTo(x,cam.y-vh); ctx.lineTo(x,cam.y+vh); }
+  for (let y=y0;y<cam.y+vh;y+=g){ ctx.moveTo(cam.x-vw,y); ctx.lineTo(cam.x+vw,y); }
+  ctx.stroke();
+  ctx.beginPath(); ctx.arc(0,0,R,0,Math.PI*2); ctx.strokeStyle='#ff4d4d'; ctx.lineWidth=14; ctx.stroke();
+
+  const f=state.f;
+  for (let i=0;i<f.length;i+=4){
+    const x=f[i], y=f[i+1];
+    if (Math.abs(x-cam.x)>vw || Math.abs(y-cam.y)>vh) continue;
+    const r=3+Math.min(6,f[i+3]*1.6);
+    ctx.globalAlpha=.25; ctx.fillStyle=`hsl(${f[i+2]},90%,60%)`;
+    ctx.beginPath(); ctx.arc(x,y,r*2,0,7); ctx.fill();
+    ctx.globalAlpha=1; ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.fill();
+  }
+
+  const sorted=[...state.w].sort((a,b)=>a.m-b.m);
+  for (const w of sorted){
+    const r=w.r||10, s=w.s;
+    for (let i=s.length-2;i>=0;i-=2){
+      const x=s[i], y=s[i+1];
+      if (Math.abs(x-cam.x)>vw+r || Math.abs(y-cam.y)>vh+r) continue;
+      const idx=i/2;
+      ctx.fillStyle=`hsl(${w.h},75%,${idx%4<2?52:44}%)`;
+      if (w.b){ ctx.globalAlpha=.25; ctx.beginPath(); ctx.arc(x,y,r*1.5,0,7); ctx.fill(); ctx.globalAlpha=1; }
+      ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.fill();
+    }
+    const hx=s[0], hy=s[1];
+    const ang = s.length>=4 ? Math.atan2(hy-s[3], hx-s[2]) : 0;
+    for (const side of [-1,1]){
+      const ex=hx+Math.cos(ang)*r*0.35+Math.cos(ang+Math.PI/2)*side*r*0.5;
+      const ey=hy+Math.sin(ang)*r*0.35+Math.sin(ang+Math.PI/2)*side*r*0.5;
+      ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(ex,ey,r*0.38,0,7); ctx.fill();
+      ctx.fillStyle='#000'; ctx.beginPath(); ctx.arc(ex+Math.cos(ang)*r*0.12,ey+Math.sin(ang)*r*0.12,r*0.2,0,7); ctx.fill();
+    }
+    ctx.fillStyle='rgba(255,255,255,.85)'; ctx.font='bold 14px system-ui'; ctx.textAlign='center';
+    ctx.fillText(w.n, hx, hy-r-8);
+  }
+
+  // HUD
+  const hud=$('hud');
+  hud.innerHTML = `Länge: <b>${me?me.m:lastMass}</b>` + (mode==='host' ? `<br>Raumcode: <b style="font-size:1.3rem;letter-spacing:3px">${roomCode}</b>` : '');
+  $('lb').innerHTML = '<b>Top 5</b><br>' + state.l.map((e,i)=>`${i+1}. ${e[0]} – ${e[1]}`).join('<br>');
+  $('dead').classList.toggle('hidden', !!me || !started);
+  if (!me) $('deadInfo').textContent = 'Deine Länge: '+lastMass;
+}
+
+let started=false, lastT=performance.now(), acc=0;
+function loop(t){
+  const dt = Math.min(0.05,(t-lastT)/1000); lastT=t;
+  if (mode==='host'){
+    const me=worms.get('host');
+    if (me && me.alive){ me.target=input.angle; me.boost=input.boost; }
+    simulate(dt);
+    const mh = me && me.alive ? me.segs[0] : {x:cam.x,y:cam.y};
+    state = snapshotFor(mh.x, mh.y);
+    acc += dt;
+    if (acc>=0.033){
+      acc=0;
+      for (const [pid,c] of conns){
+        const w=worms.get(pid); if(!c.open) continue;
+        const h = w&&w.alive ? w.segs[0] : {x:0,y:0};
+        c.send({t:'s', s:snapshotFor(h.x,h.y)});
+      }
+    }
+  } else if (mode==='guest'){
+    state = guestState();
+  }
+  if (mode) draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------- UI ---------- */
+function playerName(){ const n=$('name').value.trim()||'Spieler'; localStorage.setItem('wname',n); return n.slice(0,12); }
+function showGameUI(){
+  started=true;
+  $('menu').classList.add('hidden');
+  ['hud','lb','hint'].forEach(i=>$(i).classList.remove('hidden'));
+}
+$('host').onclick = startHost;
+$('join').onclick = ()=>{
+  const c=$('code').value.trim();
+  if (c.length!==4){ $('msg').textContent='Bitte den 4-stelligen Code eingeben.'; return; }
+  startGuest(c);
+};
+$('again').onclick = ()=>{
+  if (mode==='host'){ const w=worms.get('host'); if(w&&!w.alive) spawnWorm('host', w.name, false); }
+  else if (conn && conn.open) conn.send({t:'r'});
+};
+</script>
+</body>
+</html>
